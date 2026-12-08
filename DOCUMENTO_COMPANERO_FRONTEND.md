@@ -1,4 +1,4 @@
-# Documento de Integración Frontend — Práctica 2 (DelayedPayment + IPFS + OrbitDB)
+# Documento de Integración Frontend — Práctica 2 (DelayedPayment + IPFS Kubo)
 
 Hola, te comparto el estado del **Componente 3 (Frontend Application)** del plan acordado, las firmas exactas de ABI/eventos que ya están conectadas en la dApp y los pasos para enchufar tu despliegue de Foundry (`DelayedPayment.sol`) directamente.
 
@@ -11,7 +11,7 @@ El frontend ya está implementado y tipado siguiendo exactamente las especificac
 1. **Dependencias y Stack (`package.json`)**:
    - `ethers@5.7.0` conectado a MetaMask (`window.ethereum`).
    - `kubo-rpc-client` apuntando al nodo local de IPFS (`http://127.0.0.1:5001/api/v0`) con réplica automática a MFS (`client.files.cp`) y resolución hacia el Gateway local (`http://127.0.0.1:8080/ipfs/<CID>`).
-   - `@orbitdb/core` + `helia` + `buffer` para el `EventLog` colaborativo P2P.
+   - `buffer` como polyfill ligero para `ethers` y `kubo-rpc-client` en navegador, y registro de actividad en **IPFS puro + Kubo MFS** (`/delayed-payment-logs/index.json`) con entradas JSON enlazadas mediante `prevCid`.
 2. **Estructura `src/contracts/` (Patrón Ejercicio 1)**:
    - `src/contracts/abis/DelayedPayment.json`: ABI compilado listo para reemplazar/usar con el JSON de Foundry.
    - `src/contracts/addresses.ts`: Configuración de la dirección del contrato desplegado (`addresses.delayedPayment`). También se puede cambiar en caliente desde el botón de configuración en la barra superior de la UI sin recompilar.
@@ -30,9 +30,9 @@ El frontend ya está implementado y tipado siguiendo exactamente las especificac
    - Botón **Claim Funds (`claim(_paymentId)`)** que verifica exactamente la invariante del plan:
      $$\text{payed} == \text{amount} \;\land\; (\text{approved} == \text{true} \;\lor\; (\text{dueTime} \le \text{block.timestamp} \;\land\; \text{deliverableCID} \neq \text{""}))$$
    - Botón **Slash Debtor (`slashPayer(_paymentId)`)** cuando el plazo vence sin estar fondeado al 100% (retrocompatibilidad con Práctica 1).
-6. **Línea de Tiempo P2P con OrbitDB (`EventLog`)**:
-   - Feed append-only en vivo con los 4 tipos de evento definidos en el plan: `MILESTONE_STARTED`, `PROGRESS_UPDATE`, `DELIVERABLE_SUBMITTED` y `DISPUTE_NOTE`.
-   - Publica eventos automáticamente tras cada transacción on-chain y permite publicar actualizaciones manuales con CID adjunto opcional.
+6. **Línea de Tiempo de Actividad en IPFS puro (Kubo MFS + CIDs)**:
+   - Feed append-only con los 4 tipos de evento definidos en el plan: `MILESTONE_STARTED`, `PROGRESS_UPDATE`, `DELIVERABLE_SUBMITTED` y `DISPUTE_NOTE`.
+   - Cada entrada se ancla como JSON en IPFS (`client.add(..., { pin: true })`) enlazando `prevCid` y `txHash`, y se indexa en Kubo MFS (`/delayed-payment-logs/index.json`), con soporte para importar logs compartidos por CID (`importByCid`).
 
 ---
 

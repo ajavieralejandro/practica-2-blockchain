@@ -5,6 +5,13 @@ export const KUBO_RPC_URL = 'http://127.0.0.1:5001';
 export const IPFS_GATEWAY_BASE = 'http://127.0.0.1:8080/ipfs';
 
 /**
+ * Crea un cliente Kubo RPC apuntando al nodo local de IPFS (127.0.0.1:5001)
+ */
+export function getKuboClient() {
+  return create({ url: `${KUBO_RPC_URL}/api/v0` });
+}
+
+/**
  * Construye la URL hacia el Gateway HTTP local de Kubo
  */
 export function getIpfsGatewayUrl(cidOrUri: string): string {
@@ -43,7 +50,7 @@ export async function checkKuboStatus(): Promise<{
  */
 export async function uploadFileToIPFS(file: File): Promise<IpfsUploadResult> {
   try {
-    const client = create({ url: `${KUBO_RPC_URL}/api/v0` });
+    const client = getKuboClient();
     const arrayBuffer = await file.arrayBuffer();
     const uint8Array = new Uint8Array(arrayBuffer);
 

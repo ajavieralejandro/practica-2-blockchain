@@ -4,7 +4,7 @@ import { Buffer } from 'buffer';
 import App from './App';
 import './index.css';
 
-// Polyfill Buffer global para ethers.js, kubo-rpc-client y OrbitDB en navegador
+// Polyfill Buffer global para ethers.js y kubo-rpc-client en navegador
 if (typeof window !== 'undefined') {
   (window as any).Buffer = (window as any).Buffer || Buffer;
 }

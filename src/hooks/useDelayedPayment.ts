@@ -1,8 +1,11 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { ethers } from 'ethers';
 import { DELAYED_PAYMENT_ABI, DEFAULT_CONTRACT_ADDRESS } from '../contracts/DelayedPaymentABI';
-import { PaymentRecord, UserRole } from '../types/payment';
-import { orbitService } from '../services/orbitService';
+import { describeTxError } from '../contracts/errors';
+import { ActivityEventType, IpfsLogEntry, PaymentRecord, UserRole } from '../types/payment';
+import { ipfsLogService } from '../services/ipfsLogService';
+import { addresses } from '../contracts/addresses';
+import { designationsFromLog, formatShortId, splitValueNeeded } from '../utils/paymentRules';
 
 declare global {
   interface Window {
@@ -10,13 +13,125 @@ declare global {
   }
 }
 
-const STORAGE_PAYMENTS_KEY = 'delayed_payment_cached_records_v3';
 const STORAGE_CONTRACT_ADDR_KEY = 'delayed_payment_contract_address';
+const STORAGE_START_BLOCK_KEY = 'delayed_payment_start_block';
 
-function formatShortId(id: string): string {
-  if (!id) return '#0';
-  if (id.length <= 8) return `#${id}`;
-  return `#${id.slice(0, 6)}…${id.slice(-4)}`;
+/**
+ * Realiza una búsqueda binaria para encontrar el bloque exacto en el que
+ * fue desplegado el contrato, evitando consultar bloques previos a su existencia.
+ */
+async function findContractDeploymentBlock(
+  provider: ethers.providers.Provider,
+  contractAddr: string,
+  latestBlock: number
+): Promise<number | null> {
+  if (latestBlock <= 10000) return 0;
+
+  try {
+    const code0 = await provider.getCode(contractAddr, 0);
+    if (code0 && code0 !== '0x') return 0;
+  } catch {
+    // Continuar si el nodo no soporta bloque 0 histórico
+  }
+
+  try {
+    let low = 0;
+    let high = latestBlock;
+    let deploymentBlock = latestBlock;
+
+    for (let i = 0; i < 28 && low <= high; i++) {
+      const mid = Math.floor((low + high) / 2);
+      const code = await provider.getCode(contractAddr, mid);
+      if (code && code !== '0x') {
+        deploymentBlock = mid;
+        high = mid - 1;
+      } else {
+        low = mid + 1;
+      }
+    }
+    return deploymentBlock;
+  } catch (e) {
+    console.warn('Auto-detección de bloque de despliegue no disponible (nodo podado):', e);
+    return null;
+  }
+}
+
+/**
+ * Consulta eventos en el contrato dividiendo el rango [fromBlock, toBlock]
+ * en bloques de tamaño seguro (máx. 5.000 bloques) para no sobrepasar el límite de 10.000 de MetaMask/RPC.
+ */
+async function queryFilterChunked(
+  contract: ethers.Contract,
+  filter: ethers.EventFilter,
+  fromBlock: number,
+  toBlock: number,
+  chunkSize: number = 5000
+): Promise<ethers.Event[]> {
+  const events: ethers.Event[] = [];
+  if (fromBlock > toBlock) return events;
+
+  for (let currentFrom = fromBlock; currentFrom <= toBlock; currentFrom += chunkSize) {
+    const currentTo = Math.min(currentFrom + chunkSize - 1, toBlock);
+    try {
+      const logs = await contract.queryFilter(filter, currentFrom, currentTo);
+      events.push(...logs);
+    } catch (err: any) {
+      console.warn(`Aviso consultando bloques ${currentFrom} a ${currentTo}:`, err);
+      if (chunkSize > 1000) {
+        const subEvents = await queryFilterChunked(
+          contract,
+          filter,
+          currentFrom,
+          currentTo,
+          Math.floor(chunkSize / 2)
+        );
+        events.push(...subEvents);
+      }
+    }
+  }
+  return events;
+}
+
+/** Convierte la respuesta de payments(id) en un PaymentRecord. */
+function toRecord(id: string, p: any, parentPaymentId?: string): PaymentRecord {
+  return {
+    id,
+    shortId: formatShortId(id),
+    debtor: p.debtor,
+    beneficiary: p.beneficiary,
+    amountWei: p.amount.toString(),
+    amountEth: ethers.utils.formatEther(p.amount),
+    payedWei: p.payed.toString(),
+    payedEth: ethers.utils.formatEther(p.payed),
+    dueTime: Number(p.dueTime),
+    agreementCID: p.agreementCID || '',
+    deliverableCID: p.deliverableCID || '',
+    approved: Boolean(p.approved),
+    disputed: Boolean(p.disputed),
+    claimed: Boolean(p.claimed),
+    wasSlashed: Boolean(p.wasSlashed),
+    paidWithPaymentId: p.paidWithPaymentId.toString(),
+    paysPaymentId: p.paysPaymentId.toString(),
+    guarantor: p.guarantor,
+    guarantorAmountWei: p.guarantor_amount.toString(),
+    guarantorAmountEth: ethers.utils.formatEther(p.guarantor_amount),
+    parentPaymentId,
+  };
+}
+
+const networkLabel = (chainId: number, name: string) =>
+  chainId === 11155111
+    ? 'Sepolia Testnet'
+    : chainId === 31337 || chainId === 1337
+    ? 'Localhost / Anvil'
+    : name;
+
+interface TxLog {
+  paymentId: string | ((receipt: ethers.ContractReceipt) => string);
+  type: ActivityEventType;
+  role: UserRole;
+  message: string;
+  cidAttachment?: string;
 }
 
 export function useDelayedPayment() {
@@ -27,8 +142,24 @@ export function useDelayedPayment() {
   const [contractAddress, setContractAddressState] = useState<string>(() => {
     return localStorage.getItem(STORAGE_CONTRACT_ADDR_KEY) || DEFAULT_CONTRACT_ADDRESS;
   });
+  const [startBlock, setStartBlockState] = useState<number>(() => {
+    const saved = localStorage.getItem(STORAGE_START_BLOCK_KEY);
+    return saved ? parseInt(saved, 10) : addresses.startBlock || 0;
+  });
   const [isContractDeployed, setIsContractDeployed] = useState<boolean>(false);
-  const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [chainPayments, setPayments] = useState<PaymentRecord[]>([]);
+  const [logEntries, setLogEntries] = useState<IpfsLogEntry[]>([]);
+
+  // El garante designado vive en el log IPFS: se escucha el log y se cruza con los pagos on-chain.
+  useEffect(() => ipfsLogService.subscribe(setLogEntries), []);
+
+  const payments = useMemo<PaymentRecord[]>(() => {
+    const designations = designationsFromLog(logEntries, chainPayments);
+    return chainPayments.map((p) =>
+      designations.has(p.id) ? { ...p, designatedGuarantor: designations.get(p.id) } : p
+    );
+  }, [chainPayments, logEntries]);
+  const [slashedCount, setSlashedCount] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [txPending, setTxPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -36,79 +167,33 @@ export function useDelayedPayment() {
 
   const setContractAddress = (addr: string) => {
     const trimmed = addr.trim();
+    if (trimmed !== contractAddress) {
+      localStorage.removeItem(STORAGE_START_BLOCK_KEY);
+      setStartBlockState(addresses.startBlock || 0);
+    }
     setContractAddressState(trimmed);
     localStorage.setItem(STORAGE_CONTRACT_ADDR_KEY, trimmed);
   };
 
-  const loadFallbackPayments = useCallback((currentAccount: string): PaymentRecord[] => {
-    const raw = localStorage.getItem(STORAGE_PAYMENTS_KEY);
-    if (raw) {
-      try {
-        return JSON.parse(raw);
-      } catch {
-        // continuar a seed
-      }
+  const setStartBlock = (blockNum: number) => {
+    setStartBlockState(blockNum);
+    if (blockNum > 0) {
+      localStorage.setItem(STORAGE_START_BLOCK_KEY, blockNum.toString());
+    } else {
+      localStorage.removeItem(STORAGE_START_BLOCK_KEY);
     }
-    const nowSec = Math.floor(Date.now() / 1000);
-    const activeAddr = currentAccount || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
-    const providerAddr = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
-
-    const seed: PaymentRecord[] = [
-      {
-        id: '1001',
-        shortId: '#1001',
-        debtor: activeAddr,
-        beneficiary: providerAddr,
-        amountWei: ethers.utils.parseEther('1.0').toString(),
-        amountEth: '1.0',
-        payedWei: '0',
-        payedEth: '0.0',
-        dueTime: nowSec + 86400 * 7,
-        approved: false,
-        disputed: false,
-        claimed: false,
-        agreementCID: 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
-        deliverableCID: 'bafybeif255okcs4772x4nffomz6iypa5ptps7zfcg6r4xovuhuxgq2m2ey',
-        tokenURI: 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
-      },
-      {
-        id: '1002',
-        shortId: '#1002',
-        debtor: '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC',
-        beneficiary: activeAddr,
-        amountWei: ethers.utils.parseEther('0.4').toString(),
-        amountEth: '0.4',
-        payedWei: ethers.utils.parseEther('0.4').toString(),
-        payedEth: '0.4',
-        dueTime: nowSec + 86400 * 3,
-        approved: true,
-        disputed: false,
-        claimed: false,
-        agreementCID: 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
-        deliverableCID: 'bafybeif255okcs4772x4nffomz6iypa5ptps7zfcg6r4xovuhuxgq2m2ey',
-        tokenURI: 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi',
-        parentPaymentId: '1001',
-      },
-    ];
-    localStorage.setItem(STORAGE_PAYMENTS_KEY, JSON.stringify(seed));
-    return seed;
-  }, []);
-
-  const saveLocalPayments = (list: PaymentRecord[]) => {
-    setPayments(list);
-    localStorage.setItem(STORAGE_PAYMENTS_KEY, JSON.stringify(list));
   };
 
   /**
-   * Lee todos los pagos desde el Smart Contract DelayPayment (BC-Practica2/src/DelayedPayment.sol)
-   * usando ethers.js v5.7.0
+   * Lee todos los pagos del contrato: reconstruye los IDs a partir de NewPayment
+   * (que también se emite al dividir pagos) y lee el struct completo con payments(id).
    */
   const fetchPaymentsFromChain = useCallback(
     async (userAddr?: string) => {
       const targetUser = userAddr ?? account;
       if (!window.ethereum || !ethers.utils.isAddress(contractAddress)) {
         setIsContractDeployed(false);
-        setPayments(loadFallbackPayments(targetUser));
+        setPayments([]);
         return;
       }
 
@@ -119,113 +204,99 @@ export function useDelayedPayment() {
 
         if (!code || code === '0x') {
           setIsContractDeployed(false);
-          setPayments(loadFallbackPayments(targetUser));
-          setLoading(false);
+          setPayments([]);
           return;
         }
 
         setIsContractDeployed(true);
         const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, provider);
+        const latestBlock = await provider.getBlockNumber();
 
-        const idMap = new Map<string, ethers.BigNumber>();
-        const debtorByEvent = new Map<string, string>();
-        const parentByChild = new Map<string, string>();
+        // Determinar bloque inicial seguro sin exceder el límite de MetaMask
+        let fromBlock = 0;
+        const savedStartBlock = localStorage.getItem(STORAGE_START_BLOCK_KEY);
+        const configuredStartBlock = savedStartBlock
+          ? parseInt(savedStartBlock, 10)
+          : addresses.startBlock || 0;
 
-        try {
-          const newPaymentLogs = await contract.queryFilter(
-            contract.filters.NewPayment(),
-            0,
-            'latest'
-          );
-          for (const log of newPaymentLogs) {
-            const idBn: ethers.BigNumber | undefined = log.args?._id;
-            const debtorAddr: string | undefined = log.args?._debtor;
-            if (idBn) {
-              idMap.set(idBn.toString(), idBn);
-              if (debtorAddr) debtorByEvent.set(idBn.toString(), debtorAddr);
-            }
+        if (configuredStartBlock > 0) {
+          fromBlock = configuredStartBlock;
+        } else if (latestBlock > 10000) {
+          const detected = await findContractDeploymentBlock(provider, contractAddress, latestBlock);
+          if (detected !== null && detected >= 0) {
+            fromBlock = detected;
+            setStartBlockState(fromBlock);
+            localStorage.setItem(STORAGE_START_BLOCK_KEY, fromBlock.toString());
+          } else {
+            // Fallback para nodos podados: acotar a los últimos ~9.900 bloques
+            fromBlock = Math.max(0, latestBlock - 9900);
           }
-        } catch (e) {
-          console.warn('Aviso filtrando NewPayment:', e);
         }
 
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        const newPaymentLogs = await queryFilterChunked(
+          contract,
+          contract.filters.NewPayment(),
+          fromBlock,
+          latestBlock
+        );
+        for (const log of newPaymentLogs) {
+          const idBn: ethers.BigNumber | undefined = log.args?._id;
+          if (idBn && !seen.has(idBn.toString())) {
+            seen.add(idBn.toString());
+            ids.push(idBn.toString());
+          }
+        }
+
+        // Relación pago original -> sub-pago (divisiones por hito o por cruce de deudas)
+        const parentOf = new Map<string, string>();
         try {
-          const milestoneLogs = await contract.queryFilter(
-            contract.filters.MilestoneApproved(),
-            0,
-            'latest'
+          const splitLogs = await queryFilterChunked(
+            contract,
+            contract.filters.SplitPayment(),
+            fromBlock,
+            latestBlock
           );
-          for (const log of milestoneLogs) {
-            const origBn: ethers.BigNumber | undefined = log.args?.originalPaymentId;
-            const mIdBn: ethers.BigNumber | undefined = log.args?.milestonePaymentId;
-            if (mIdBn) {
-              idMap.set(mIdBn.toString(), mIdBn);
-              if (origBn) parentByChild.set(mIdBn.toString(), origBn.toString());
-            }
+          for (const log of splitLogs) {
+            const parent = log.args?._paymentId?.toString();
+            const child = log.args?._splittedId?.toString();
+            if (parent && child) parentOf.set(child, parent);
           }
         } catch {
-          // continuar
+          // continuar sin relaciones de división
         }
 
-        const fetched: PaymentRecord[] = [];
-        for (const [idStr, rawId] of idMap.entries()) {
-          try {
-            const p = await contract.payments(rawId);
-            let owner = debtorByEvent.get(idStr) || ethers.constants.AddressZero;
-            let tokenUri = '';
-            let isBurned = false;
-
+        const fetched = await Promise.all(
+          ids.map(async (id) => {
             try {
-              owner = await contract.ownerOf(rawId);
-              tokenUri = await contract.tokenURI(rawId);
-            } catch {
-              isBurned = true;
+              return toRecord(id, await contract.payments(id), parentOf.get(id));
+            } catch (itemErr) {
+              console.warn('Error leyendo pago individual:', id, itemErr);
+              return null;
             }
+          })
+        );
+        setPayments(fetched.filter((p): p is PaymentRecord => p !== null).reverse());
 
-            const amountWei = p.amount.toString();
-            const payedWei = p.payed.toString();
-            const agreementCID = p.agreementCID || '';
-            const deliverableCID = p.deliverableCID || '';
-
-            fetched.push({
-              id: idStr,
-              shortId: formatShortId(idStr),
-              beneficiary: p.beneficiary,
-              debtor: owner,
-              amountWei,
-              amountEth: ethers.utils.formatEther(p.amount),
-              payedWei,
-              payedEth: ethers.utils.formatEther(p.payed),
-              dueTime: Number(p.dueTime),
-              approved: Boolean(p.approved),
-              disputed: Boolean(p.disputed),
-              claimed: isBurned,
-              agreementCID,
-              deliverableCID,
-              tokenURI: tokenUri || `ipfs://${agreementCID}`,
-              parentPaymentId: parentByChild.get(idStr),
-            });
-          } catch (itemErr) {
-            console.warn('Error leyendo pago individual:', idStr, itemErr);
-          }
+        if (targetUser) {
+          const count: ethers.BigNumber = await contract.slashed(targetUser);
+          setSlashedCount(count.toNumber());
         }
-
-        setPayments(fetched.reverse());
       } catch (err: any) {
-        console.warn('Usando estado local sincronizado:', err);
-        setPayments(loadFallbackPayments(targetUser));
+        console.warn('No se pudo sincronizar con el contrato:', err);
+        setError(describeTxError(err, 'No se pudo leer el estado del contrato.'));
       } finally {
         setLoading(false);
       }
     },
-    [account, contractAddress, loadFallbackPayments]
+    [account, contractAddress]
   );
 
   const connectWallet = useCallback(async () => {
     setError(null);
     if (!window.ethereum) {
       setError('MetaMask no detectado. Instala la extensión MetaMask en tu navegador.');
-      setPayments(loadFallbackPayments(''));
       return;
     }
 
@@ -238,468 +309,362 @@ export function useDelayedPayment() {
         const currentAddr = ethers.utils.getAddress(accounts[0]);
         setAccount(currentAddr);
         setChainId(network.chainId);
-        setNetworkName(
-          network.chainId === 11155111
-            ? 'Sepolia Testnet'
-            : network.chainId === 31337 || network.chainId === 1337
-            ? 'Localhost / Anvil'
-            : network.name
-        );
-
+        setNetworkName(networkLabel(network.chainId, network.name));
         await fetchPaymentsFromChain(currentAddr);
       }
     } catch (err: any) {
-      setError(err?.message || 'Error al conectar con MetaMask.');
-      setPayments(loadFallbackPayments(''));
+      setError(describeTxError(err, 'Error al conectar con MetaMask.'));
     }
-  }, [fetchPaymentsFromChain, loadFallbackPayments]);
+  }, [fetchPaymentsFromChain]);
 
   useEffect(() => {
-    if (window.ethereum) {
-      const provider = new ethers.providers.Web3Provider(window.ethereum);
-      provider
-        .listAccounts()
-        .then(async (accounts) => {
-          if (accounts.length > 0) {
-            const currentAddr = ethers.utils.getAddress(accounts[0]);
-            const net = await provider.getNetwork();
-            setAccount(currentAddr);
-            setChainId(net.chainId);
-            setNetworkName(
-              net.chainId === 11155111
-                ? 'Sepolia Testnet'
-                : net.chainId === 31337 || net.chainId === 1337
-                ? 'Localhost / Anvil'
-                : net.name
-            );
-            await fetchPaymentsFromChain(currentAddr);
-          } else {
-            setPayments(loadFallbackPayments(''));
-          }
-        })
-        .catch(() => {
-          setPayments(loadFallbackPayments(''));
-        });
-
-      const handleAccountsChanged = (accs: string[]) => {
-        if (accs.length > 0) {
-          const checksummed = ethers.utils.getAddress(accs[0]);
-          setAccount(checksummed);
-          fetchPaymentsFromChain(checksummed);
-        } else {
-          setAccount('');
+    if (!window.ethereum) return;
+    const provider = new ethers.providers.Web3Provider(window.ethereum);
+    provider
+      .listAccounts()
+      .then(async (accounts) => {
+        if (accounts.length > 0) {
+          const currentAddr = ethers.utils.getAddress(accounts[0]);
+          const net = await provider.getNetwork();
+          setAccount(currentAddr);
+          setChainId(net.chainId);
+          setNetworkName(networkLabel(net.chainId, net.name));
+          await fetchPaymentsFromChain(currentAddr);
         }
-      };
+      })
+      .catch(() => undefined);
 
-      const handleChainChanged = () => {
-        window.location.reload();
-      };
+    const handleAccountsChanged = (accs: string[]) => {
+      if (accs.length > 0) {
+        const checksummed = ethers.utils.getAddress(accs[0]);
+        setAccount(checksummed);
+        fetchPaymentsFromChain(checksummed);
+      } else {
+        setAccount('');
+      }
+    };
 
-      window.ethereum.on('accountsChanged', handleAccountsChanged);
-      window.ethereum.on('chainChanged', handleChainChanged);
+    const handleChainChanged = () => {
+      window.location.reload();
+    };
 
-      return () => {
-        window.ethereum.removeListener('accountsChanged', handleAccountsChanged);
-        window.ethereum.removeListener('chainChanged', handleChainChanged);
-      };
-    } else {
-      setPayments(loadFallbackPayments(''));
-    }
-  }, [fetchPaymentsFromChain, loadFallbackPayments]);
+    window.ethereum.on('accountsChanged', handleAccountsChanged);
+    window.ethereum.on('chainChanged', handleChainChanged);
 
+    return () => {
+      window.ethereum.removeListener('accountsChanged', handleAccountsChanged);
+      window.ethereum.removeListener('chainChanged', handleChainChanged);
+    };
+  }, [fetchPaymentsFromChain]);
+
+  // Elegir automáticamente la vista según el papel predominante de la cuenta
   useEffect(() => {
     if (!account || payments.length === 0) return;
     const lower = account.toLowerCase();
-    const asBeneficiary = payments.filter((p) => p.beneficiary.toLowerCase() === lower).length;
-    const asDebtor = payments.filter((p) => p.debtor.toLowerCase() === lower).length;
-    if (asBeneficiary > asDebtor) {
-      setRole('provider');
-    } else if (asDebtor > 0) {
-      setRole('client');
-    }
+    const counts: Record<UserRole, number> = {
+      client: payments.filter((p) => p.debtor.toLowerCase() === lower).length,
+      provider: payments.filter((p) => p.beneficiary.toLowerCase() === lower).length,
+      guarantor: payments.filter((p) => p.guarantor.toLowerCase() === lower).length,
+    };
+    const best = (Object.keys(counts) as UserRole[]).reduce((a, b) =>
+      counts[b] > counts[a] ? b : a
+    );
+    if (counts[best] > 0) setRole(best);
+    // Solo al cambiar de cuenta, para no pisar la elección manual del usuario
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account]);
 
   /**
-   * 1. createPayment(uint256 _dueTime, uint256 _amount, address _beneficiary, string calldata _agreementCID)
+   * Ejecuta una transacción contra el contrato: firma con MetaMask, espera confirmación,
+   * resincroniza el estado y registra el evento en el log de actividad IPFS.
    */
+  const runTx = async (
+    pendingLabel: string,
+    send: (contract: ethers.Contract) => Promise<ethers.ContractTransaction>,
+    log?: TxLog
+  ): Promise<ethers.ContractReceipt> => {
+    setError(null);
+    if (!window.ethereum) {
+      const msg = 'MetaMask no detectado.';
+      setError(msg);
+      throw new Error(msg);
+    }
+    if (!isContractDeployed) {
+      const msg = 'No hay un contrato DelayPayment desplegado en esta dirección y red.';
+      setError(msg);
+      throw new Error(msg);
+    }
+
+    setTxPending(pendingLabel);
+    try {
+      const provider = new ethers.providers.Web3Provider(window.ethereum);
+      const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, provider.getSigner());
+      const tx = await send(contract);
+      setLastTxHash(tx.hash);
+      const receipt = await tx.wait();
+      await fetchPaymentsFromChain(account);
+
+      if (log) {
+        try {
+          await ipfsLogService.addEvent({
+            paymentId: typeof log.paymentId === 'function' ? log.paymentId(receipt) : log.paymentId,
+            type: log.type,
+            author: account,
+            role: log.role,
+            message: log.message,
+            cidAttachment: log.cidAttachment,
+            txHash: tx.hash,
+          });
+        } catch (logErr) {
+          console.warn('No se pudo registrar el evento en el log IPFS:', logErr);
+        }
+      }
+      return receipt;
+    } catch (err: any) {
+      const msg = describeTxError(err, 'La transacción falló.');
+      setError(msg);
+      throw err;
+    } finally {
+      setTxPending(null);
+    }
+  };
+
+  const idFromEvent = (receipt: ethers.ContractReceipt, event: string, arg: string) =>
+    receipt.events?.find((e) => e.event === event)?.args?.[arg]?.toString();
+
+  // ---------------------------------------------------------------------------
+  // Deudor (cliente)
+  // ---------------------------------------------------------------------------
+
+  /** createPayment(...) y, si se pide, pay(id) por el total. */
   const createPayment = async (params: {
     dueTime: number;
     amountEth: string;
     beneficiary: string;
     agreementCID: string;
     fundImmediately?: boolean;
+    /** Opcional: garante elegido por el deudor (se registra en el log IPFS, no on-chain). */
+    designatedGuarantor?: string;
   }) => {
-    setError(null);
-    const shouldFund = params.fundImmediately ?? false;
-    setTxPending(
-      shouldFund
-        ? 'Acuñando pago ERC-721 (createPayment) y depositando fondos en Escrow (pay)...'
-        : 'Acuñando pago diferido ERC-721 (createPayment)...'
+    const beneficiary = ethers.utils.getAddress(params.beneficiary.trim());
+    const amountWei = ethers.utils.parseEther(params.amountEth);
+    const designated = params.designatedGuarantor?.trim()
+      ? ethers.utils.getAddress(params.designatedGuarantor.trim())
+      : '';
+    if (designated && designated === beneficiary) {
+      const msg = 'El beneficiario no puede ser el garante del pago.';
+      setError(msg);
+      throw new Error(msg);
+    }
+
+    const receipt = await runTx(
+      'Creando el pago (createPayment)...',
+      (c) => c.createPayment(params.dueTime, amountWei, beneficiary, params.agreementCID),
+      {
+        paymentId: (r) => idFromEvent(r, 'NewPayment', '_id') || '0',
+        type: 'MILESTONE_STARTED',
+        role: 'client',
+        message: `Pago creado por ${params.amountEth} ETH con el acuerdo en IPFS.`,
+        cidAttachment: params.agreementCID,
+      }
     );
 
-    try {
-      const cleanBeneficiary = ethers.utils.getAddress(params.beneficiary.trim());
-      const amountWei = ethers.utils.parseEther(params.amountEth);
-      let createdId = String(Math.floor(1000 + Math.random() * 9000));
-
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = await contract.createPayment(
-          params.dueTime,
-          amountWei,
-          cleanBeneficiary,
-          params.agreementCID
-        );
-        setLastTxHash(tx.hash);
-        const receipt = await tx.wait();
-
-        const newPaymentEvt = receipt.events?.find((e: any) => e.event === 'NewPayment');
-        if (newPaymentEvt?.args?._id) {
-          createdId = newPaymentEvt.args._id.toString();
-        }
-
-        if (shouldFund && newPaymentEvt?.args?._id) {
-          setTxPending(`Fondeando pago #${createdId.slice(0, 6)} mediante pay()...`);
-          const payTx = await contract.pay(newPaymentEvt.args._id, { value: amountWei });
-          setLastTxHash(payTx.hash);
-          await payTx.wait();
-        }
-
-        await fetchPaymentsFromChain(account);
-      } else {
-        const sender = account || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
-        const newRecord: PaymentRecord = {
-          id: createdId,
-          shortId: `#${createdId}`,
-          beneficiary: cleanBeneficiary,
-          debtor: sender,
-          amountWei: amountWei.toString(),
-          amountEth: params.amountEth,
-          payedWei: shouldFund ? amountWei.toString() : '0',
-          payedEth: shouldFund ? params.amountEth : '0.0',
-          dueTime: params.dueTime,
-          approved: false,
-          disputed: false,
-          claimed: false,
-          agreementCID: params.agreementCID,
-          deliverableCID: '',
-          tokenURI: `ipfs://${params.agreementCID}`,
-        };
-        saveLocalPayments([newRecord, ...payments]);
+    const newId = idFromEvent(receipt, 'NewPayment', '_id');
+    if (designated && newId) {
+      try {
+        await ipfsLogService.addEvent({
+          paymentId: newId,
+          type: 'GUARANTOR_DESIGNATED',
+          author: account,
+          role: 'client',
+          message: `El deudor designa a ${designated} como garante. Debe depositar la garantía con addGuarantor antes del vencimiento.`,
+          designatedGuarantor: designated,
+          txHash: receipt.transactionHash,
+        });
+      } catch (logErr) {
+        console.warn('No se pudo registrar el garante designado en el log IPFS:', logErr);
+        setError('El pago se creó, pero no se pudo registrar el garante designado en el log IPFS.');
       }
-
-      await orbitService.addEvent({
-        paymentId: createdId,
-        type: 'MILESTONE_STARTED',
-        author: account || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
-        role: 'client',
-        message: `Pago diferido creado (${params.amountEth} ETH) con acuerdo en IPFS (${
-          shouldFund ? 'Fondeado vía pay()' : 'Listo para fondear por hitos en splitAndApproveMilestone'
-        }).`,
-        cidAttachment: params.agreementCID,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar createPayment');
-      throw err;
-    } finally {
-      setTxPending(null);
+    }
+    if (params.fundImmediately && newId) {
+      await fundPayment(newId, params.amountEth);
     }
   };
 
-  /**
-   * 1b. pay(uint256 _paymentId) payable
-   */
-  const fundPayment = async (paymentId: string, amountEth: string) => {
-    setError(null);
-    setTxPending(`Depositando ${amountEth} ETH en el pago #${paymentId.slice(0, 6)} vía pay()...`);
-
-    try {
-      const addWei = ethers.utils.parseEther(amountEth);
-
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = await contract.pay(paymentId, { value: addWei });
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      } else {
-        const updated = payments.map((p) => {
-          if (p.id !== paymentId) return p;
-          const nextPayed = ethers.BigNumber.from(p.payedWei).add(addWei);
-          return {
-            ...p,
-            payedWei: nextPayed.toString(),
-            payedEth: ethers.utils.formatEther(nextPayed),
-          };
-        });
-        saveLocalPayments(updated);
-      }
-
-      await orbitService.addEvent({
+  /** pay(id) con msg.value. */
+  const fundPayment = (paymentId: string, amountEth: string) =>
+    runTx(
+      `Depositando ${amountEth} ETH en el pago ${formatShortId(paymentId)} (pay)...`,
+      (c) => c.pay(paymentId, { value: ethers.utils.parseEther(amountEth) }),
+      {
         paymentId,
         type: 'PROGRESS_UPDATE',
-        author: account || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
         role: 'client',
-        message: `Fondeo ejecutado en el contrato mediante pay(): +${amountEth} ETH.`,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar pay(paymentId)');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
+        message: `Depósito de ${amountEth} ETH en el escrow (pay).`,
+      }
+    );
+
+  /** approvePayment(id): aprueba el entregable sin dividir. */
+  const approvePayment = (paymentId: string) =>
+    runTx(
+      `Aprobando el entregable del pago ${formatShortId(paymentId)} (approvePayment)...`,
+      (c) => c.approvePayment(paymentId),
+      {
+        paymentId,
+        type: 'PROGRESS_UPDATE',
+        role: 'client',
+        message: 'Entregable aprobado por el cliente: el proveedor ya puede cobrar (approvePayment).',
+      }
+    );
 
   /**
-   * 2. submitDeliverable(uint256 _paymentId, string calldata _deliverableCID)
+   * splitAndApproveMilestone(id, amount): aprueba `amount` del pago. Usa primero lo ya
+   * depositado y solo envía como msg.value lo que falte.
    */
-  const submitDeliverable = async (paymentId: string, deliverableCID: string) => {
-    setError(null);
-    setTxPending(`Registrando entregable en Smart Contract para el pago #${paymentId.slice(0, 6)}...`);
+  const splitAndApproveMilestone = async (paymentId: string, amountEth: string) => {
+    const target = payments.find((p) => p.id === paymentId);
+    if (!target) throw new Error('Pago no encontrado');
+    const amountWei = ethers.utils.parseEther(amountEth);
+    const value = splitValueNeeded(target, amountWei);
 
-    try {
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = await contract.submitDeliverable(paymentId, deliverableCID);
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      } else {
-        const updated = payments.map((p) =>
-          p.id === paymentId
-            ? {
-                ...p,
-                deliverableCID,
-              }
-            : p
-        );
-        saveLocalPayments(updated);
+    await runTx(
+      `Aprobando ${amountEth} ETH del pago ${formatShortId(paymentId)} (splitAndApproveMilestone)...`,
+      (c) => c.splitAndApproveMilestone(paymentId, amountWei, { value }),
+      {
+        paymentId,
+        type: 'PROGRESS_UPDATE',
+        role: 'client',
+        message: `Hito aprobado por ${amountEth} ETH (splitAndApproveMilestone).`,
+        cidAttachment: target.deliverableCID,
       }
+    );
+  };
 
-      await orbitService.addEvent({
+  /** disputePayment(id): exige fondeo completo; envía lo que falte como msg.value. */
+  const disputePayment = (paymentId: string, valueWei: ethers.BigNumber, reason: string) =>
+    runTx(
+      `Abriendo disputa sobre el pago ${formatShortId(paymentId)} (disputePayment)...`,
+      (c) => c.disputePayment(paymentId, { value: valueWei }),
+      {
+        paymentId,
+        type: 'DISPUTE_NOTE',
+        role: 'client',
+        message: reason ? `Disputa abierta: ${reason}` : 'Disputa abierta por el cliente.',
+      }
+    );
+
+  /** undisputePayment(id). */
+  const undisputePayment = (paymentId: string) =>
+    runTx(
+      `Retirando la disputa del pago ${formatShortId(paymentId)} (undisputePayment)...`,
+      (c) => c.undisputePayment(paymentId),
+      {
+        paymentId,
+        type: 'DISPUTE_NOTE',
+        role: 'client',
+        message: 'Disputa retirada por el cliente.',
+      }
+    );
+
+  /** payWithPayment(withId, debtId): salda una deuda con un cobro propio. */
+  const payWithPayment = (receivableId: string, debtId: string) =>
+    runTx(
+      `Saldando la deuda ${formatShortId(debtId)} con el cobro ${formatShortId(receivableId)} (payWithPayment)...`,
+      (c) => c.payWithPayment(receivableId, debtId),
+      {
+        paymentId: debtId,
+        type: 'PROGRESS_UPDATE',
+        role: 'client',
+        message: `Deuda cubierta con el cobro ${formatShortId(receivableId)} (payWithPayment).`,
+      }
+    );
+
+  // ---------------------------------------------------------------------------
+  // Beneficiario (proveedor)
+  // ---------------------------------------------------------------------------
+
+  /** submitDeliverable(id, cid). */
+  const submitDeliverable = (paymentId: string, deliverableCID: string) =>
+    runTx(
+      `Registrando el entregable del pago ${formatShortId(paymentId)} (submitDeliverable)...`,
+      (c) => c.submitDeliverable(paymentId, deliverableCID),
+      {
         paymentId,
         type: 'DELIVERABLE_SUBMITTED',
-        author: account || '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
         role: 'provider',
-        message: `Entregable de hito anclado en IPFS y registrado en el contrato (submitDeliverable).`,
+        message: 'Entregable subido a IPFS y registrado en el contrato.',
         cidAttachment: deliverableCID,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar submitDeliverable');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
-
-  /**
-   * 3. splitAndApproveMilestone(uint256 _paymentId) external payable
-   *    (En BC-Practica2/src/DelayedPayment.sol recibe 1 parámetro _paymentId y msg.value es el monto del hito)
-   */
-  const splitAndApproveMilestone = async (
-    paymentId: string,
-    splitAmountEth: string,
-    deliverableCID: string
-  ) => {
-    setError(null);
-    setTxPending(`Ejecutando splitAndApproveMilestone{value: ${splitAmountEth} ETH}(#${paymentId.slice(0, 6)})...`);
-
-    try {
-      const splitWei = ethers.utils.parseEther(splitAmountEth);
-
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = await contract.splitAndApproveMilestone(paymentId, { value: splitWei });
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      } else {
-        const target = payments.find((p) => p.id === paymentId);
-        if (!target) throw new Error('Pago no encontrado');
-
-        const currentWei = ethers.BigNumber.from(target.amountWei);
-        if (splitWei.gt(currentWei) || splitWei.lte(0)) {
-          throw new Error('El monto a dividir excede el saldo del pago principal o es inválido.');
-        }
-
-        const remainingWei = currentWei.sub(splitWei);
-        const remainingEth = ethers.utils.formatEther(remainingWei);
-        const newSubId = `${paymentId}-${Math.floor(10 + Math.random() * 89)}`;
-
-        const splittedToken: PaymentRecord = {
-          id: newSubId,
-          shortId: `#${newSubId}`,
-          beneficiary: target.beneficiary,
-          debtor: target.debtor,
-          amountWei: splitWei.toString(),
-          amountEth: splitAmountEth,
-          payedWei: splitWei.toString(),
-          payedEth: splitAmountEth,
-          dueTime: target.dueTime,
-          approved: true,
-          disputed: false,
-          claimed: false,
-          agreementCID: target.agreementCID,
-          deliverableCID: deliverableCID || target.deliverableCID,
-          tokenURI: `ipfs://${target.agreementCID}`,
-          parentPaymentId: target.id,
-        };
-
-        const updated = payments.map((p) =>
-          p.id === paymentId
-            ? {
-                ...p,
-                amountWei: remainingWei.toString(),
-                amountEth: remainingEth,
-                deliverableCID: '',
-              }
-            : p
-        );
-        saveLocalPayments([splittedToken, ...updated]);
       }
-
-      await orbitService.addEvent({
-        paymentId,
-        type: 'PROGRESS_UPDATE',
-        author: account || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
-        role: 'client',
-        message: `Hito aprobado y fondeado por ${splitAmountEth} ETH mediante splitAndApproveMilestone{value}. Nuevo token hijo listo para claim.`,
-        cidAttachment: deliverableCID,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar splitAndApproveMilestone');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
-
-  /**
-   * 4. claim(uint256 _paymentId)
-   */
-  const claimPayment = async (paymentId: string) => {
-    setError(null);
-    setTxPending(`Reclamando fondos en Escrow para el token #${paymentId.slice(0, 6)} (claim)...`);
-
-    try {
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = await contract.claim(paymentId);
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      } else {
-        const updated = payments.map((p) => (p.id === paymentId ? { ...p, claimed: true } : p));
-        saveLocalPayments(updated);
-      }
-
-      await orbitService.addEvent({
-        paymentId,
-        type: 'PROGRESS_UPDATE',
-        author: account || '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
-        role: 'provider',
-        message: `Fondos reclamados exitosamente mediante claim(#${paymentId}). Token ERC-721 quemado.`,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar claim');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
-
-  /**
-   * 5. disputePayment(uint256 _paymentId) & undisputePayment(uint256 _paymentId)
-   */
-  const toggleDisputePayment = async (paymentId: string, currentlyDisputed: boolean) => {
-    setError(null);
-    setTxPending(
-      currentlyDisputed
-        ? `Levantando disputa del pago #${paymentId.slice(0, 6)} (undisputePayment)...`
-        : `Congelando pago en disputa #${paymentId.slice(0, 6)} (disputePayment)...`
     );
 
-    try {
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-
-        const tx = currentlyDisputed
-          ? await contract.undisputePayment(paymentId)
-          : await contract.disputePayment(paymentId);
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      } else {
-        const updated = payments.map((p) =>
-          p.id === paymentId ? { ...p, disputed: !currentlyDisputed } : p
-        );
-        saveLocalPayments(updated);
-      }
-
-      await orbitService.addEvent({
+  /** claim(id). */
+  const claimPayment = (paymentId: string) =>
+    runTx(
+      `Cobrando el pago ${formatShortId(paymentId)} (claim)...`,
+      (c) => c.claim(paymentId),
+      {
         paymentId,
-        type: 'DISPUTE_NOTE',
-        author: account || '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
-        role: 'client',
-        message: currentlyDisputed
-          ? `Disputa resuelta por el cliente mediante undisputePayment(#${paymentId}).`
-          : `Pago marcado en disputa mediante disputePayment(#${paymentId}). Reclamo bloqueado hasta resolución.`,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al cambiar estado de disputa');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
-
-  /**
-   * 6. slashPayer(uint256 _paymentId)
-   */
-  const slashPayer = async (paymentId: string) => {
-    setError(null);
-    setTxPending(`Ejecutando slashPayer(#${paymentId.slice(0, 6)}) por impago tras vencimiento...`);
-    try {
-      if (window.ethereum && isContractDeployed) {
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
-        const signer = provider.getSigner();
-        const contract = new ethers.Contract(contractAddress, DELAYED_PAYMENT_ABI, signer);
-        const tx = await contract.slashPayer(paymentId);
-        setLastTxHash(tx.hash);
-        await tx.wait();
-        await fetchPaymentsFromChain(account);
-      }
-      await orbitService.addEvent({
-        paymentId,
-        type: 'DISPUTE_NOTE',
-        author: account || '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
+        type: 'PROGRESS_UPDATE',
         role: 'provider',
-        message: `Deudor penalizado mediante slashPayer(#${paymentId}) por vencimiento con entregable presentado pero impago.`,
-      });
-    } catch (err: any) {
-      setError(err?.reason || err?.message || 'Error al ejecutar slashPayer');
-      throw err;
-    } finally {
-      setTxPending(null);
-    }
-  };
+        message: 'Fondos cobrados por el proveedor (claim).',
+      }
+    );
+
+  /** slashPayer(id): penaliza al deudor y, si hay garantía, la transfiere al que llama. */
+  const slashPayer = (paymentId: string) =>
+    runTx(
+      `Penalizando al deudor del pago ${formatShortId(paymentId)} (slashPayer)...`,
+      (c) => c.slashPayer(paymentId),
+      {
+        paymentId,
+        type: 'DISPUTE_NOTE',
+        role: 'provider',
+        message: 'Deudor penalizado por vencimiento impago (slashPayer).',
+      }
+    );
+
+  /** executeGuarantee(id): cobra la garantía de un pago vencido e impago. */
+  const executeGuarantee = (paymentId: string) =>
+    runTx(
+      `Ejecutando la garantía del pago ${formatShortId(paymentId)} (executeGuarantee)...`,
+      (c) => c.executeGuarantee(paymentId),
+      {
+        paymentId,
+        type: 'DISPUTE_NOTE',
+        role: 'provider',
+        message: 'Garantía ejecutada por impago (executeGuarantee).',
+      }
+    );
+
+  // ---------------------------------------------------------------------------
+  // Garante
+  // ---------------------------------------------------------------------------
+
+  /** addGuarantor(id) con el depósito como msg.value. */
+  const addGuarantor = (paymentId: string, amountEth: string) =>
+    runTx(
+      `Depositando ${amountEth} ETH como garantía del pago ${formatShortId(paymentId)} (addGuarantor)...`,
+      (c) => c.addGuarantor(paymentId, { value: ethers.utils.parseEther(amountEth) }),
+      {
+        paymentId,
+        type: 'PROGRESS_UPDATE',
+        role: 'guarantor',
+        message: `Garante asignado con un depósito de ${amountEth} ETH (addGuarantor).`,
+      }
+    );
+
+  /** withdrawGuarantee(id). */
+  const withdrawGuarantee = (paymentId: string) =>
+    runTx(
+      `Retirando la garantía del pago ${formatShortId(paymentId)} (withdrawGuarantee)...`,
+      (c) => c.withdrawGuarantee(paymentId),
+      {
+        paymentId,
+        type: 'PROGRESS_UPDATE',
+        role: 'guarantor',
+        message: 'Garantía devuelta al garante (withdrawGuarantee).',
+      }
+    );
 
   return {
     account,
@@ -709,8 +674,11 @@ export function useDelayedPayment() {
     setRole,
     contractAddress,
     setContractAddress,
+    startBlock,
+    setStartBlock,
     isContractDeployed,
     payments,
+    slashedCount,
     loading,
     txPending,
     error,
@@ -718,12 +686,23 @@ export function useDelayedPayment() {
     lastTxHash,
     connectWallet,
     refreshPayments: () => fetchPaymentsFromChain(account),
+    // deudor
     createPayment,
     fundPayment,
-    submitDeliverable,
+    approvePayment,
     splitAndApproveMilestone,
+    disputePayment,
+    undisputePayment,
+    payWithPayment,
+    // beneficiario
+    submitDeliverable,
     claimPayment,
-    toggleDisputePayment,
     slashPayer,
+    executeGuarantee,
+    // garante
+    addGuarantor,
+    withdrawGuarantee,
   };
 }
+
+export type DelayedPaymentApi = ReturnType<typeof useDelayedPayment>;
