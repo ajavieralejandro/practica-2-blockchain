@@ -13,8 +13,9 @@ declare global {
   }
 }
 
-const STORAGE_CONTRACT_ADDR_KEY = 'delayed_payment_contract_address';
-const STORAGE_START_BLOCK_KEY = 'delayed_payment_start_block';
+// Claves versionadas: así no se reutiliza una dirección local (Anvil) guardada antes del deploy en Sepolia.
+const STORAGE_CONTRACT_ADDR_KEY = 'delayed_payment_contract_address_sepolia_v1';
+const STORAGE_START_BLOCK_KEY = 'delayed_payment_start_block_sepolia_v1';
 
 /**
  * Realiza una búsqueda binaria para encontrar el bloque exacto en el que
@@ -164,6 +165,21 @@ export function useDelayedPayment() {
   const [txPending, setTxPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastTxHash, setLastTxHash] = useState<string | null>(null);
+
+  const wrongNetwork = chainId !== null && chainId !== addresses.chainId;
+
+  /** Pide a MetaMask cambiar a la red del despliegue (el usuario lo confirma en MetaMask). */
+  const switchToExpectedNetwork = async () => {
+    if (!window.ethereum) return;
+    try {
+      await window.ethereum.request({
+        method: 'wallet_switchEthereumChain',
+        params: [{ chainId: ethers.utils.hexValue(addresses.chainId) }],
+      });
+    } catch (err: any) {
+      setError(describeTxError(err, `No se pudo cambiar a la red ${addresses.chainName}.`));
+    }
+  };
 
   const setContractAddress = (addr: string) => {
     const trimmed = addr.trim();
@@ -678,6 +694,9 @@ export function useDelayedPayment() {
     setStartBlock,
     isContractDeployed,
     payments,
+    wrongNetwork,
+    expectedNetwork: addresses.chainName,
+    switchToExpectedNetwork,
     slashedCount,
     loading,
     txPending,

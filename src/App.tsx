@@ -14,6 +14,7 @@ import { GuaranteeModal } from './components/GuaranteeModal';
 import { PaymentDetailModal } from './components/PaymentDetailModal';
 import { PaymentRecord } from './types/payment';
 import { buildIndex } from './utils/paymentRules';
+import { addresses } from './contracts/addresses';
 
 type ModalKind = 'fund' | 'split' | 'dispute' | 'crossPay' | 'guarantee' | 'detail';
 
@@ -72,7 +73,23 @@ export function App() {
           </div>
         )}
 
-        {!dp.isContractDeployed && account && (
+        {dp.wrongNetwork && account && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span className="flex-1">
+              MetaMask está en la red {dp.networkName}, pero el contrato está desplegado en {dp.expectedNetwork}.
+            </span>
+            <button
+              type="button"
+              onClick={() => dp.switchToExpectedNetwork()}
+              className="rounded-lg bg-amber-400 px-3 py-1.5 font-bold text-amber-950 hover:bg-amber-300"
+            >
+              Cambiar a {dp.expectedNetwork}
+            </button>
+          </div>
+        )}
+
+        {!dp.isContractDeployed && account && !dp.wrongNetwork && (
           <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800">
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
             <span>
@@ -86,7 +103,14 @@ export function App() {
           <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs text-slate-700">
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
             <span>Última transacción confirmada:</span>
-            <code className="font-mono text-emerald-600">{lastTxHash}</code>
+            <a
+              href={`${addresses.explorerUrl}/tx/${lastTxHash}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-mono text-emerald-700 underline-offset-2 hover:underline"
+            >
+              {lastTxHash}
+            </a>
           </div>
         )}
       </div>
