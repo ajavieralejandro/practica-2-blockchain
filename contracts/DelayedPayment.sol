@@ -9,6 +9,8 @@ interface PaymentErrors {
 
     //Payments should not be overpayed
     error OverpaymentError(uint256 amount, uint256 owed);
+
+    //Paying with another payment should not underpay
     error UnderpaymentError(uint256 amount, uint256 owed);
 
     //Payments that can't yet be reclaimed
@@ -134,9 +136,7 @@ contract DelayPayment {
     function _clearSlashIfNeeded(Payment storage _payment) private {
         if (_payment.wasSlashed) {
             _payment.wasSlashed = false;
-            if (slashed[_payment.debtor] > 0) {
-                slashed[_payment.debtor] -= 1;
-            }
+            slashed[_payment.debtor] -= 1;
         }
     }
 
@@ -198,20 +198,16 @@ contract DelayPayment {
         if (bytes(_agreementCID).length == 0) {
             revert PaymentErrors.InvalidCID();
         }
-        uint256 _id = uint256(keccak256(abi.encodePacked(_debtor, counter)));
+        uint256 id = uint256(keccak256(abi.encodePacked(_debtor, counter)));
         counter += 1;
-        if (_id == 0) {
-            _id = uint256(keccak256(abi.encodePacked(_debtor, counter)));
-            counter += 1;
-        }
-        Payment storage p = payments[_id];
+        Payment storage p = payments[id];
         p.debtor = _debtor;
         p.beneficiary = _beneficiary;
         p.amount = _amount;
         p.dueTime = uint48(_dueTime);
         p.agreementCID = _agreementCID;
-        emit NewPayment(_beneficiary, _debtor, _id);
-        return _id;
+        emit NewPayment(_beneficiary, _debtor, id);
+        return id;
     }
 
     /*
@@ -294,9 +290,6 @@ contract DelayPayment {
         if (msg.sender != _with.beneficiary) {
             revert PaymentErrors.NotBeneficiary(msg.sender, _withId);
         }
-        if (_payment.disputed) {
-            revert PaymentErrors.DisputedPayment(_paymentId);
-        }
         if (_with.disputed) {
             revert PaymentErrors.DisputedPayment(_withId);
         }
@@ -310,7 +303,6 @@ contract DelayPayment {
             revert PaymentErrors.Payed(_paymentId);
         }
 
-        // UC6: receivable must be in time (dueTime <= target dueTime and not expired) OR already fully paid & unclaimed
         bool inTime = _with.dueTime >= block.timestamp && _with.dueTime <= _payment.dueTime;
         bool alreadyPaidUnclaimed = _with.payed >= _with.amount;
         if (!inTime && !alreadyPaidUnclaimed) {
@@ -339,7 +331,6 @@ contract DelayPayment {
         payments[linkedPaymentId].paysPaymentId = _paymentId;
         _payment.paidWithPaymentId = linkedPaymentId;
 
-        _clearSlashIfNeeded(_payment);
 
         emit CrossDebtSettled(_withId, _paymentId, linkedPaymentId, _payment.beneficiary);
         return linkedPaymentId;
@@ -420,7 +411,6 @@ contract DelayPayment {
                 revert PaymentErrors.Unpayed(_paymentId);
             }
             payment.claimed = true;
-            _clearSlashIfNeeded(payment);
             (bool success, ) = msg.sender.call{value: payment.amount}("");
             require(success);
             emit PaymentClaimed(_paymentId, msg.sender, payment.amount);
@@ -472,15 +462,10 @@ contract DelayPayment {
     */
     function slashPayer(uint256 _paymentId)
         public
-        paymentExists(_paymentId)
+        isBeneficiary(msg.sender, _paymentId)
         notClaimed(_paymentId)
     {
         Payment storage _payment = payments[_paymentId];
-        bool isAllowedCaller = msg.sender == _payment.beneficiary ||
-            (_payment.paysPaymentId != 0 && msg.sender == payments[_payment.paysPaymentId].beneficiary);
-        if (!isAllowedCaller) {
-            revert PaymentErrors.NotBeneficiary(msg.sender, _paymentId);
-        }
         if (_payment.paidWithPaymentId != 0) {
             revert PaymentErrors.PaymentAlreadyLinked(_paymentId);
         }
@@ -522,7 +507,7 @@ contract DelayPayment {
     /*
         @dev submits a deliverable to a Payment, setting the corresponding Payment.deliverableCID field
     */
-    function submitDeliverable(uint256 _paymentId, string calldata _deliverableCID) external paymentExists(_paymentId) notClaimed(_paymentId) isBeneficiary(msg.sender, _paymentId) {
+    function submitDeliverable(uint256 _paymentId, string calldata _deliverableCID) external  isBeneficiary(msg.sender, _paymentId) notClaimed(_paymentId)  {
         if (payments[_paymentId].approved) {
             revert PaymentErrors.AlreadyApproved(_paymentId);
         }
@@ -731,7 +716,7 @@ contract DelayPayment {
             - caller must be the beneficiary of _paymentId
             - the payment must be past due, unpaid, undisputed, delivered, and have guarantor_amount > 0
     */
-    function executeGuarantee(uint256 _paymentId) external paymentExists(_paymentId) notClaimed(_paymentId) isBeneficiary(msg.sender, _paymentId) {
+    function executeGuarantee(uint256 _paymentId) external isBeneficiary(msg.sender, _paymentId) notClaimed(_paymentId)  {
         Payment storage payment = payments[_paymentId];
         if (payment.paidWithPaymentId != 0) {
             revert PaymentErrors.PaymentAlreadyLinked(_paymentId);

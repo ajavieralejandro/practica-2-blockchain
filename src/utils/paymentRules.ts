@@ -32,7 +32,7 @@ export const isDebtor = (p: PaymentRecord, acct: string) => same(p.debtor, acct)
 export const isBeneficiary = (p: PaymentRecord, acct: string) => same(p.beneficiary, acct);
 export const isGuarantorOf = (p: PaymentRecord, acct: string) => same(p.guarantor, acct);
 
-/** El acreedor final: si p salda otra deuda, también su beneficiario puede actuar (slashPayer). */
+/** El acreedor final: si p salda otra deuda, el beneficiario de esa deuda (solo informativo). */
 export const isLinkedCreditor = (p: PaymentRecord, idx: PaymentIndex, acct: string) =>
   isPledgedReceivable(p) && same(idx.get(p.paysPaymentId)?.beneficiary, acct);
 
@@ -92,7 +92,8 @@ export const crossPayProblem = (
   if (!isDebtor(debt, acct)) return 'No eres el deudor de esta deuda.';
   if (!isBeneficiary(receivable, acct)) return 'No eres el beneficiario de ese cobro.';
   if (debt.claimed || receivable.claimed) return 'Uno de los pagos ya fue cobrado.';
-  if (debt.disputed || receivable.disputed) return 'Uno de los pagos está en disputa.';
+  // El contrato solo rechaza el cobro en disputa (_with.disputed); la deuda puede estarlo.
+  if (receivable.disputed) return 'Ese cobro está en disputa.';
   if (isLinkedDebt(debt)) return 'La deuda ya está vinculada.';
   if (isPledgedReceivable(receivable)) return 'Ese cobro ya respalda otra deuda.';
   if (isFullyPaid(debt)) return 'La deuda ya está pagada.';
@@ -137,10 +138,10 @@ export const claimProblem = (
   return null;
 };
 
-/** slashPayer(): (beneficiario o acreedor vinculado), vencido estrictamente, impago, con entregable. */
-export const canSlash = (p: PaymentRecord, idx: PaymentIndex, acct: string, now = nowSec()) =>
+/** slashPayer(): solo el beneficiario (isBeneficiary), vencido estrictamente, impago, con entregable. */
+export const canSlash = (p: PaymentRecord, _idx: PaymentIndex, acct: string, now = nowSec()) =>
   !p.claimed &&
-  (isBeneficiary(p, acct) || isLinkedCreditor(p, idx, acct)) &&
+  isBeneficiary(p, acct) &&
   !isLinkedDebt(p) &&
   !p.wasSlashed &&
   !isFullyPaid(p) &&

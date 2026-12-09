@@ -141,7 +141,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
           <div>
             <div className="font-bold">Tu cuenta tiene {slashedCount} pago(s) penalizado(s).</div>
             <div className="mt-0.5 text-rose-800">
-              No puedes crear pagos nuevos hasta fondear por completo las deudas vencidas (o cubrirlas con un cruce).
+              No puedes crear pagos nuevos hasta fondear por completo las deudas penalizadas (pagando, aprobando o disputando). Si la cubres con un cruce, la penalización se levanta cuando se cobre.
             </div>
           </div>
         </div>
